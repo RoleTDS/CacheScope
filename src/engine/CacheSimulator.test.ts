@@ -651,4 +651,145 @@ describe("CacheSimulator", () => {
       ).toThrow();
     }
   });
+
+  it('defaults replacementPolicy to "FIFO" and rejects invalid policies', () => {
+    const defaultSim = createSimulator();
+    expect(defaultSim.replacementPolicy).toBe("FIFO");
+
+    const invalidPolicies = ["LFU", "RANDOM", "lru", ""];
+    for (const policy of invalidPolicies) {
+      expect(
+        () =>
+          new CacheSimulator({
+            memorySizeBytes: 256,
+            cacheSizeBytes: 64,
+            blockSizeBytes: 4,
+            associativity: 2,
+            replacementPolicy: policy as "FIFO",
+          })
+      ).toThrow();
+    }
+  });
+
+  it("diverges between FIFO and LRU on the same access sequence", () => {
+    const baseConfig = {
+      memorySizeBytes: 256,
+      cacheSizeBytes: 64,
+      blockSizeBytes: 4,
+      associativity: 2,
+    };
+
+    const fifoSim = new CacheSimulator({ ...baseConfig, replacementPolicy: "FIFO" });
+    const lruSim = new CacheSimulator({ ...baseConfig, replacementPolicy: "LRU" });
+
+    const sequence = [0x00, 0x20, 0x00, 0x40];
+    const fifoResults = sequence.map(addr => fifoSim.read(addr));
+    const lruResults = sequence.map(addr => lruSim.read(addr));
+
+    expect(fifoResults[3].evictedBlockNumber).toBe(0);
+    expect(lruResults[3].evictedBlockNumber).toBe(8);
+
+    // Block 0 remains a hit in LRU, but misses in FIFO
+    expect(lruSim.read(0x00).hit).toBe(true);
+    expect(fifoSim.read(0x00).hit).toBe(false);
+  });
+
+  it("evicts the least recently used block after read hits in fully associative mode", () => {
+    const simulator = new CacheSimulator({
+      memorySizeBytes: 64,
+      cacheSizeBytes: 16,
+      blockSizeBytes: 4,
+      associativity: 4,
+      replacementPolicy: "LRU",
+    });
+
+    simulator.read(0x00); // block 0 (MRU order: 0)
+    simulator.read(0x04); // block 1 (MRU order: 0, 1)
+    simulator.read(0x08); // block 2 (MRU order: 0, 1, 2)
+    simulator.read(0x0C); // block 3 (MRU order: 0, 1, 2, 3)
+
+    // Refresh blocks 0 and 1 via read hits -> LRU is now block 2
+    expect(simulator.read(0x00).hit).toBe(true);
+    expect(simulator.read(0x04).hit).toBe(true);
+
+    const fifth = simulator.read(0x10); // block 4 -> evicts block 2
+    expect(fifth.hit).toBe(false);
+    expect(fifth.evictedBlockNumber).toBe(2);
+
+    // Next miss -> LRU is now block 3
+    const sixth = simulator.read(0x14); // block 5 -> evicts block 3
+    expect(sixth.hit).toBe(false);
+    expect(sixth.evictedBlockNumber).toBe(3);
+  });
+
+  it("updates LRU recency on write hits", () => {
+    const simulator = new CacheSimulator({
+      memorySizeBytes: 256,
+      cacheSizeBytes: 64,
+      blockSizeBytes: 4,
+      associativity: 2,
+      replacementPolicy: "LRU",
+    });
+
+    simulator.read(0x00); // block 0 in set 0
+    simulator.read(0x20); // block 8 in set 0 (LRU = block 0)
+
+    // Write hit on block 0 promotes it to MRU; block 8 becomes LRU
+    const writeHit = simulator.write(0x01, 0xAB);
+    expect(writeHit.hit).toBe(true);
+
+    const eviction = simulator.read(0x40); // block 16 in set 0 -> evicts block 8
+    expect(eviction.hit).toBe(false);
+    expect(eviction.evictedBlockNumber).toBe(8);
+
+    const retained = simulator.read(0x01);
+    expect(retained.hit).toBe(true);
+    expect(retained.value).toBe(0xAB);
+  });
+
+  it("maintains independent LRU replacement order across sets", () => {
+    const simulator = new CacheSimulator({
+      memorySizeBytes: 256,
+      cacheSizeBytes: 64,
+      blockSizeBytes: 4,
+      associativity: 2,
+      replacementPolicy: "LRU",
+    });
+
+    // Set 0: block 0 (0x00), block 8 (0x20)
+    // Set 1: block 1 (0x04), block 9 (0x24)
+    simulator.read(0x00);
+    simulator.read(0x04);
+    simulator.read(0x20);
+    simulator.read(0x24);
+
+    // Refresh block 0 in set 0 only; set 1's LRU must remain block 1
+    expect(simulator.read(0x00).hit).toBe(true);
+
+    expect(simulator.read(0x40).evictedBlockNumber).toBe(8);
+    expect(simulator.read(0x44).evictedBlockNumber).toBe(1);
+  });
+
+  it("resets LRU replacement history on clearCache", () => {
+    const simulator = new CacheSimulator({
+      memorySizeBytes: 256,
+      cacheSizeBytes: 64,
+      blockSizeBytes: 4,
+      associativity: 2,
+      replacementPolicy: "LRU",
+    });
+
+    simulator.read(0x00); // block 0
+    simulator.read(0x20); // block 8
+    simulator.read(0x00); // promote block 0
+
+    simulator.clearCache();
+
+    // Insert in reverse order after clear: block 8 first, then block 0
+    simulator.read(0x20);
+    simulator.read(0x00);
+
+    // Without hit promotion after clear, block 8 is LRU and must be evicted
+    expect(simulator.read(0x40).evictedBlockNumber).toBe(8);
+  });
 });
