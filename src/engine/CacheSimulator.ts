@@ -1,9 +1,12 @@
 
+export type ReplacementPolicy = "FIFO" | "LRU";
+
 export interface CacheConfig {
   memorySizeBytes: number;
   cacheSizeBytes: number;
   blockSizeBytes: number;
   associativity?: number;
+  replacementPolicy?: ReplacementPolicy;
 }
 
 export interface CacheGeometry extends CacheConfig {
@@ -94,9 +97,11 @@ function validateConfig(config: CacheConfig): {
   geometry: CacheGeometry;
   associativity: number;
   setCount: number;
+  replacementPolicy: ReplacementPolicy;
 } {
   const { memorySizeBytes, cacheSizeBytes, blockSizeBytes } = config;
   const associativity = config.associativity ?? 1;
+  const replacementPolicy = config.replacementPolicy ?? "FIFO";
 
   if (!isPowerOfTwo(memorySizeBytes)) {
     throw new Error("Memory size must be a positive power of two.");
@@ -112,6 +117,10 @@ function validateConfig(config: CacheConfig): {
 
   if (!isPowerOfTwo(associativity)) {
     throw new Error("Associativity must be a positive power of two.");
+  }
+
+  if (replacementPolicy !== "FIFO" && replacementPolicy !== "LRU") {
+    throw new Error('Replacement policy must be "FIFO" or "LRU".');
   }
 
   if (cacheSizeBytes > memorySizeBytes) {
@@ -148,6 +157,7 @@ function validateConfig(config: CacheConfig): {
     },
     associativity,
     setCount,
+    replacementPolicy,
   };
 }
 
@@ -155,10 +165,11 @@ export class CacheSimulator {
   public readonly geometry: CacheGeometry;
   public readonly associativity: number;
   public readonly setCount: number;
+  public readonly replacementPolicy: ReplacementPolicy;
 
   private readonly mainMemory: Uint8Array;
   private readonly cacheSets: InternalCacheLine[][];
-  private readonly fifoQueues: number[][];
+  private readonly replacementQueues: number[][];
 
   private statistics: CacheStatistics = createEmptyStatistics();
 
@@ -167,6 +178,7 @@ export class CacheSimulator {
     this.geometry = validated.geometry;
     this.associativity = validated.associativity;
     this.setCount = validated.setCount;
+    this.replacementPolicy = validated.replacementPolicy;
 
     this.mainMemory = new Uint8Array(config.memorySizeBytes);
 
@@ -179,7 +191,7 @@ export class CacheSimulator {
       }))
     );
 
-    this.fifoQueues = Array.from({ length: this.setCount }, () => []);
+    this.replacementQueues = Array.from({ length: this.setCount }, () => []);
   }
 
   private validateAddress(address: number): void {
@@ -253,8 +265,21 @@ export class CacheSimulator {
       return { line: set[emptyWay], way: emptyWay, hit: false };
     }
 
-    const victimWay = this.fifoQueues[setIndex].shift()!;
+    const victimWay = this.replacementQueues[setIndex].shift()!;
     return { line: set[victimWay], way: victimWay, hit: false };
+  }
+
+  private updateRecencyOnHit(setIndex: number, way: number): void {
+    if (this.replacementPolicy !== "LRU") {
+      return;
+    }
+
+    const queue = this.replacementQueues[setIndex];
+    const currentPos = queue.indexOf(way);
+    if (currentPos !== -1) {
+      queue.splice(currentPos, 1);
+      queue.push(way);
+    }
   }
 
   private performAccess(
@@ -272,7 +297,9 @@ export class CacheSimulator {
     let memoryRead = false;
     let memoryWrite = false;
 
-    if (!hit) {
+    if (hit) {
+      this.updateRecencyOnHit(parts.lineIndex, way);
+    } else {
       if (line.valid) {
         evictedBlockNumber = line.blockNumber;
         this.statistics.evictions++;
@@ -293,8 +320,7 @@ export class CacheSimulator {
       line.tag = parts.tag;
       line.blockNumber = parts.blockNumber;
 
-      // Record insertion order for FIFO; hits intentionally do not refresh it.
-      this.fifoQueues[parts.lineIndex].push(way);
+      this.replacementQueues[parts.lineIndex].push(way);
 
       memoryRead = true;
       this.statistics.memoryReads++;
@@ -395,7 +421,7 @@ export class CacheSimulator {
       }
     }
 
-    for (const queue of this.fifoQueues) {
+    for (const queue of this.replacementQueues) {
       queue.length = 0;
     }
 
