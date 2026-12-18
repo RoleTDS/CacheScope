@@ -3,6 +3,7 @@ export interface CacheConfig {
   memorySizeBytes: number;
   cacheSizeBytes: number;
   blockSizeBytes: number;
+  associativity?: number;
 }
 
 export interface CacheGeometry extends CacheConfig {
@@ -52,6 +53,19 @@ export interface CacheLineSnapshot {
   data: number[];
 }
 
+export interface CacheWaySnapshot {
+  way: number;
+  valid: boolean;
+  tag: number | null;
+  blockNumber: number | null;
+  data: number[];
+}
+
+export interface CacheSetSnapshot {
+  setIndex: number;
+  ways: CacheWaySnapshot[];
+}
+
 interface InternalCacheLine {
   valid: boolean;
   tag: number | null;
@@ -76,8 +90,13 @@ function isPowerOfTwo(value: number): boolean {
   );
 }
 
-function validateConfig(config: CacheConfig): CacheGeometry {
+function validateConfig(config: CacheConfig): {
+  geometry: CacheGeometry;
+  associativity: number;
+  setCount: number;
+} {
   const { memorySizeBytes, cacheSizeBytes, blockSizeBytes } = config;
+  const associativity = config.associativity ?? 1;
 
   if (!isPowerOfTwo(memorySizeBytes)) {
     throw new Error("Memory size must be a positive power of two.");
@@ -91,6 +110,10 @@ function validateConfig(config: CacheConfig): CacheGeometry {
     throw new Error("Block size must be a positive power of two.");
   }
 
+  if (!isPowerOfTwo(associativity)) {
+    throw new Error("Associativity must be a positive power of two.");
+  }
+
   if (cacheSizeBytes > memorySizeBytes) {
     throw new Error("Cache capacity cannot exceed main memory capacity.");
   }
@@ -99,51 +122,64 @@ function validateConfig(config: CacheConfig): CacheGeometry {
     throw new Error("Block size cannot exceed cache capacity.");
   }
 
-  if (cacheSizeBytes % blockSizeBytes !== 0) {
-    throw new Error("Cache size must be divisible by block size.");
+  const lineCount = cacheSizeBytes / blockSizeBytes;
+
+  if (associativity > lineCount) {
+    throw new Error("Associativity cannot exceed total cache lines.");
   }
 
-  const lineCount = cacheSizeBytes / blockSizeBytes;
+  const setCount = lineCount / associativity;
 
   const addressBits = Math.log2(memorySizeBytes);
   const offsetBits = Math.log2(blockSizeBytes);
-  const indexBits = Math.log2(lineCount);
+  const indexBits = Math.log2(setCount);
   const tagBits = addressBits - offsetBits - indexBits;
 
   return {
-    memorySizeBytes,
-    cacheSizeBytes,
-    blockSizeBytes,
-    addressBits,
-    offsetBits,
-    indexBits,
-    tagBits,
-    lineCount,
+    geometry: {
+      memorySizeBytes,
+      cacheSizeBytes,
+      blockSizeBytes,
+      addressBits,
+      offsetBits,
+      indexBits,
+      tagBits,
+      lineCount,
+    },
+    associativity,
+    setCount,
   };
 }
 
 export class CacheSimulator {
   public readonly geometry: CacheGeometry;
+  public readonly associativity: number;
+  public readonly setCount: number;
 
   private readonly mainMemory: Uint8Array;
-  private readonly cacheLines: InternalCacheLine[];
+  private readonly cacheSets: InternalCacheLine[][];
+  private readonly fifoQueues: number[][];
 
   private statistics: CacheStatistics = createEmptyStatistics();
 
   constructor(config: CacheConfig) {
-    this.geometry = validateConfig(config);
+    const validated = validateConfig(config);
+    this.geometry = validated.geometry;
+    this.associativity = validated.associativity;
+    this.setCount = validated.setCount;
 
     this.mainMemory = new Uint8Array(config.memorySizeBytes);
 
-    this.cacheLines = Array.from(
-      { length: this.geometry.lineCount },
-      () => ({
+    this.cacheSets = Array.from({ length: this.setCount }, () =>
+      Array.from({ length: this.associativity }, () => ({
         valid: false,
         tag: null,
         blockNumber: null,
         data: new Uint8Array(this.geometry.blockSizeBytes),
-      })
+      }))
     );
+
+    this.fifoQueues = Array.from({ length: this.setCount }, () => []);
   }
 
   private validateAddress(address: number): void {
@@ -167,13 +203,11 @@ export class CacheSimulator {
       address / this.geometry.blockSizeBytes
     );
 
-    const lineIndex = blockNumber % this.geometry.lineCount;
+    const lineIndex = blockNumber % this.setCount;
 
     const offset = address % this.geometry.blockSizeBytes;
 
-    const tag = Math.floor(
-      blockNumber / this.geometry.lineCount
-    );
+    const tag = Math.floor(blockNumber / this.setCount);
 
     return {
       address,
@@ -200,16 +234,39 @@ export class CacheSimulator {
     return this.performAccess("write", address, value);
   }
 
+  private selectTargetLine(setIndex: number, tag: number): {
+    line: InternalCacheLine;
+    way: number;
+    hit: boolean;
+  } {
+    const set = this.cacheSets[setIndex];
+
+    const hitWay = set.findIndex(
+      (candidate) => candidate.valid && candidate.tag === tag
+    );
+    if (hitWay !== -1) {
+      return { line: set[hitWay], way: hitWay, hit: true };
+    }
+
+    const emptyWay = set.findIndex((candidate) => !candidate.valid);
+    if (emptyWay !== -1) {
+      return { line: set[emptyWay], way: emptyWay, hit: false };
+    }
+
+    const victimWay = this.fifoQueues[setIndex].shift()!;
+    return { line: set[victimWay], way: victimWay, hit: false };
+  }
+
   private performAccess(
     operation: "read" | "write",
     address: number,
     writeValue?: number
   ): CacheAccessResult {
     const parts = this.decodeAddress(address);
-
-    const line = this.cacheLines[parts.lineIndex];
-
-    const hit = line.valid && line.tag === parts.tag;
+    const { line, way, hit } = this.selectTargetLine(
+      parts.lineIndex,
+      parts.tag
+    );
 
     let evictedBlockNumber: number | null = null;
     let memoryRead = false;
@@ -235,6 +292,9 @@ export class CacheSimulator {
       line.valid = true;
       line.tag = parts.tag;
       line.blockNumber = parts.blockNumber;
+
+      // Record insertion order for FIFO; hits intentionally do not refresh it.
+      this.fifoQueues[parts.lineIndex].push(way);
 
       memoryRead = true;
       this.statistics.memoryReads++;
@@ -294,12 +354,27 @@ export class CacheSimulator {
   }
 
   public getCacheSnapshot(): CacheLineSnapshot[] {
-    return this.cacheLines.map((line, index) => ({
-      index,
-      valid: line.valid,
-      tag: line.tag,
-      blockNumber: line.blockNumber,
-      data: line.valid ? Array.from(line.data) : [],
+    return this.cacheSets.flatMap((set, setIndex) =>
+      set.map((line, way) => ({
+        index: setIndex * this.associativity + way,
+        valid: line.valid,
+        tag: line.tag,
+        blockNumber: line.blockNumber,
+        data: line.valid ? Array.from(line.data) : [],
+      }))
+    );
+  }
+
+  public getSetsSnapshot(): CacheSetSnapshot[] {
+    return this.cacheSets.map((set, setIndex) => ({
+      setIndex,
+      ways: set.map((line, way) => ({
+        way,
+        valid: line.valid,
+        tag: line.tag,
+        blockNumber: line.blockNumber,
+        data: line.valid ? Array.from(line.data) : [],
+      })),
     }));
   }
 
@@ -311,11 +386,17 @@ export class CacheSimulator {
 
   // Clear the cache and counters, preserving main memory contents.
   public clearCache(): void {
-    for (const line of this.cacheLines) {
-      line.valid = false;
-      line.tag = null;
-      line.blockNumber = null;
-      line.data.fill(0);
+    for (const set of this.cacheSets) {
+      for (const line of set) {
+        line.valid = false;
+        line.tag = null;
+        line.blockNumber = null;
+        line.data.fill(0);
+      }
+    }
+
+    for (const queue of this.fifoQueues) {
+      queue.length = 0;
     }
 
     this.statistics = createEmptyStatistics();
