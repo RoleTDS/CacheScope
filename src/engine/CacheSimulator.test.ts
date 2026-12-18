@@ -416,4 +416,239 @@ describe("CacheSimulator", () => {
     expect(simulator.getStatistics().accesses).toBe(0);
     expect(simulator.getStatistics().memoryWrites).toBe(0);
   });
+
+  it("defaults associativity to 1 with setCount equal to lineCount", () => {
+    const simulator = createSimulator();
+
+    expect(simulator.associativity).toBe(1);
+    expect(simulator.setCount).toBe(16);
+    expect(simulator.getSetsSnapshot()).toHaveLength(16);
+  });
+
+  it("supports 2-way set-associative geometry, decoding, and FIFO eviction", () => {
+    // 256B memory, 64B cache, 4B blocks, 2-way -> 16 lines, 8 sets, indexBits=3, tagBits=3
+    const simulator = new CacheSimulator({
+      memorySizeBytes: 256,
+      cacheSizeBytes: 64,
+      blockSizeBytes: 4,
+      associativity: 2,
+    });
+
+    expect(simulator.associativity).toBe(2);
+    expect(simulator.setCount).toBe(8);
+    expect(simulator.geometry).toMatchObject({
+      addressBits: 8,
+      offsetBits: 2,
+      indexBits: 3,
+      tagBits: 3,
+      lineCount: 16,
+    });
+
+    // 0x2C = 44 -> block 11 -> setIndex = 11 % 8 = 3, tag = floor(11 / 8) = 1, offset = 0
+    expect(simulator.decodeAddress(0x2C)).toEqual({
+      address: 0x2C,
+      blockNumber: 11,
+      lineIndex: 3,
+      tag: 1,
+      offset: 0,
+    });
+
+    // Three blocks mapping to set 0: block 0 (0x00), block 8 (0x20), block 16 (0x40)
+    expect(simulator.read(0x00).hit).toBe(false);
+    expect(simulator.read(0x20).hit).toBe(false);
+    expect(simulator.read(0x00).hit).toBe(true);
+    expect(simulator.read(0x20).hit).toBe(true);
+
+    // 3rd distinct block in set 0 evicts block 0 (oldest in FIFO)
+    const evictResult = simulator.read(0x40);
+    expect(evictResult.hit).toBe(false);
+    expect(evictResult.evictedBlockNumber).toBe(0);
+    expect(simulator.read(0x20).hit).toBe(true);
+    expect(simulator.read(0x00).hit).toBe(false);
+  });
+
+  it("supports 4-way set-associative geometry, decoding, and FIFO eviction", () => {
+    // 256B memory, 64B cache, 4B blocks, 4-way -> 16 lines, 4 sets, indexBits=2, tagBits=4
+    const simulator = new CacheSimulator({
+      memorySizeBytes: 256,
+      cacheSizeBytes: 64,
+      blockSizeBytes: 4,
+      associativity: 4,
+    });
+
+    expect(simulator.associativity).toBe(4);
+    expect(simulator.setCount).toBe(4);
+    expect(simulator.geometry).toMatchObject({
+      addressBits: 8,
+      offsetBits: 2,
+      indexBits: 2,
+      tagBits: 4,
+      lineCount: 16,
+    });
+
+    // 0x2C = 44 -> block 11 -> setIndex = 11 % 4 = 3, tag = floor(11 / 4) = 2, offset = 0
+    expect(simulator.decodeAddress(0x2C)).toEqual({
+      address: 0x2C,
+      blockNumber: 11,
+      lineIndex: 3,
+      tag: 2,
+      offset: 0,
+    });
+
+    // Fill all 4 ways of set 1: blocks 1 (0x04), 5 (0x14), 9 (0x24), 13 (0x34)
+    expect(simulator.read(0x04).hit).toBe(false);
+    expect(simulator.read(0x14).hit).toBe(false);
+    expect(simulator.read(0x24).hit).toBe(false);
+    expect(simulator.read(0x34).hit).toBe(false);
+    expect(simulator.getStatistics().evictions).toBe(0);
+
+    // All 4 remain resident
+    expect(simulator.read(0x04).hit).toBe(true);
+    expect(simulator.read(0x14).hit).toBe(true);
+    expect(simulator.read(0x24).hit).toBe(true);
+    expect(simulator.read(0x34).hit).toBe(true);
+
+    // 5th distinct block in set 1 (block 17 = 0x44) evicts block 1
+    const fifth = simulator.read(0x44);
+    expect(fifth.hit).toBe(false);
+    expect(fifth.evictedBlockNumber).toBe(1);
+  });
+
+  it("supports fully associative caching with zero index bits and FIFO eviction", () => {
+    // 64B memory, 16B cache, 4B blocks, 4-way -> 4 lines, 1 set, indexBits=0, tagBits=4
+    const simulator = new CacheSimulator({
+      memorySizeBytes: 64,
+      cacheSizeBytes: 16,
+      blockSizeBytes: 4,
+      associativity: 4,
+    });
+
+    expect(simulator.setCount).toBe(1);
+    expect(simulator.geometry).toMatchObject({
+      addressBits: 6,
+      offsetBits: 2,
+      indexBits: 0,
+      tagBits: 4,
+      lineCount: 4,
+    });
+
+    // Every block maps to set 0 with tag === blockNumber
+    expect(simulator.decodeAddress(0x1B)).toEqual({
+      address: 0x1B,
+      blockNumber: 6,
+      lineIndex: 0,
+      tag: 6,
+      offset: 3,
+    });
+
+    simulator.read(0x00); // block 0
+    simulator.read(0x04); // block 1
+    simulator.read(0x08); // block 2
+    simulator.read(0x0C); // block 3
+
+    const fifth = simulator.read(0x10); // block 4 -> evicts block 0
+    expect(fifth.hit).toBe(false);
+    expect(fifth.evictedBlockNumber).toBe(0);
+
+    const sixth = simulator.read(0x14); // block 5 -> evicts block 1
+    expect(sixth.hit).toBe(false);
+    expect(sixth.evictedBlockNumber).toBe(1);
+  });
+
+  it("does not refresh FIFO insertion order on read or write hits", () => {
+    const simulator = new CacheSimulator({
+      memorySizeBytes: 256,
+      cacheSizeBytes: 64,
+      blockSizeBytes: 4,
+      associativity: 2,
+    });
+
+    // Fill set 0 with block 0 (0x00) then block 8 (0x20)
+    simulator.read(0x00);
+    simulator.read(0x20);
+
+    // Both read hit and write hit on oldest block (block 0) must NOT refresh its FIFO position
+    expect(simulator.read(0x00).hit).toBe(true);
+    expect(simulator.write(0x01, 0xCC).hit).toBe(true);
+
+    // Next miss in set 0 (block 16 = 0x40) must still evict block 0, not block 8
+    const eviction = simulator.read(0x40);
+    expect(eviction.hit).toBe(false);
+    expect(eviction.evictedBlockNumber).toBe(0);
+
+    // Block 8 remains cached; block 0 reloads with written byte intact
+    expect(simulator.read(0x20).hit).toBe(true);
+    const reloaded = simulator.read(0x01);
+    expect(reloaded.hit).toBe(false);
+    expect(reloaded.value).toBe(0xCC);
+  });
+
+  it("maintains independent FIFO queues per set and resets them on clearCache", () => {
+    const simulator = new CacheSimulator({
+      memorySizeBytes: 256,
+      cacheSizeBytes: 64,
+      blockSizeBytes: 4,
+      associativity: 2,
+    });
+
+    // Set 0: block 0 (0x00), block 8 (0x20)
+    // Set 1: block 1 (0x04), block 9 (0x24)
+    simulator.read(0x00);
+    simulator.read(0x04);
+    simulator.read(0x20);
+    simulator.read(0x24);
+
+    // Evict twice in set 0 (block 16 = 0x40, block 24 = 0x60); set 1 must be untouched
+    expect(simulator.read(0x40).evictedBlockNumber).toBe(0);
+    expect(simulator.read(0x60).evictedBlockNumber).toBe(8);
+    expect(simulator.read(0x04).hit).toBe(true);
+    expect(simulator.read(0x24).hit).toBe(true);
+
+    // Clearing cache resets FIFO queues cleanly
+    simulator.clearCache();
+    simulator.read(0x20); // inserted first in set 0 after clear
+    simulator.read(0x00); // inserted second in set 0 after clear
+    expect(simulator.read(0x40).evictedBlockNumber).toBe(8);
+  });
+
+  it("exposes structured set/way snapshots with defensive data copies", () => {
+    const simulator = new CacheSimulator({
+      memorySizeBytes: 256,
+      cacheSizeBytes: 64,
+      blockSizeBytes: 4,
+      associativity: 2,
+    });
+
+    simulator.write(0x05, 0x42); // block 1 -> set 1, way 0
+    simulator.write(0x26, 0x84); // block 9 -> set 1, way 1
+
+    const sets = simulator.getSetsSnapshot();
+    expect(sets).toHaveLength(8);
+    expect(sets[1]).toEqual({
+      setIndex: 1,
+      ways: [
+        { way: 0, valid: true, tag: 0, blockNumber: 1, data: [0, 0x42, 0, 0] },
+        { way: 1, valid: true, tag: 1, blockNumber: 9, data: [0, 0, 0x84, 0] },
+      ],
+    });
+
+    sets[1].ways[0].data[1] = 0xFF;
+    expect(simulator.read(0x05).value).toBe(0x42);
+  });
+
+  it("rejects invalid associativity configurations", () => {
+    const invalidAssociativities = [0, -2, 3, 1.5, Number.NaN, 32];
+
+    for (const associativity of invalidAssociativities) {
+      expect(
+        () =>
+          new CacheSimulator({
+            memorySizeBytes: 256,
+            cacheSizeBytes: 64,
+            blockSizeBytes: 4,
+            associativity,
+          })
+      ).toThrow();
+    }
+  });
 });
