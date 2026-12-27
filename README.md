@@ -1,4 +1,4 @@
-# CacheScope
+# CacheScope (https://cachescope.vercel.app/)
 
 An interactive **Memory & Cache Architecture Simulator** built with React, TypeScript, and Vite. CacheScope lets you configure CPU cache geometry, run step-by-step memory access traces, and inspect live cache state, address bit breakdowns, evictions, and hit/miss statistics.
 
